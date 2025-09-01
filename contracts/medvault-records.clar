@@ -25,6 +25,10 @@
 (define-constant ACCESS-TYPE-READ-ONLY u1)
 (define-constant ACCESS-TYPE-FULL-ACCESS u2) ;; Placeholder for future extension
 
+;; Validation constants
+(define-constant MAX-TIMESTAMP u4294967295) ;; Max uint32 timestamp (year 2106)
+(define-constant MIN-TIMESTAMP u1640995200) ;; Jan 1, 2022 as reasonable minimum
+
 ;; --- Data Maps and Variables ---
 
 ;; Map: patient-records
@@ -96,6 +100,14 @@
   (and (> (len hash) u0) (<= (len hash) u256))
 )
 
+(define-private (is-valid-timestamp (timestamp uint))
+  (and (>= timestamp MIN-TIMESTAMP) (<= timestamp MAX-TIMESTAMP))
+)
+
+(define-private (is-valid-access-type (access-type uint))
+  (or (is-eq access-type ACCESS-TYPE-READ-ONLY) (is-eq access-type ACCESS-TYPE-FULL-ACCESS))
+)
+
 (define-private (is-access-expired (access-info {granted-by: principal, access-type: uint, grant-date: uint, expiration-date: uint}) (current-timestamp uint))
   (and (> (get expiration-date access-info) u0) (>= current-timestamp (get expiration-date access-info)))
 )
@@ -109,6 +121,7 @@
 (define-public (create-record (ipfs-hash (string-ascii 256)) (current-timestamp uint))
   (begin
     (asserts! (is-valid-ipfs-hash ipfs-hash) ERR-INVALID-IPFS-HASH)
+    (asserts! (is-valid-timestamp current-timestamp) ERR-NOT-AUTHORIZED)
 
     (var-set record-id-counter (+ (var-get record-id-counter) u1))
     (let ((new-record-id (var-get record-id-counter)))
@@ -131,6 +144,7 @@
 (define-public (update-record-ipfs-hash (record-id uint) (new-ipfs-hash (string-ascii 256)) (current-timestamp uint))
   (begin
     (asserts! (is-valid-ipfs-hash new-ipfs-hash) ERR-INVALID-IPFS-HASH)
+    (asserts! (is-valid-timestamp current-timestamp) ERR-NOT-AUTHORIZED)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
 
     (match (map-get? patient-records record-id)
@@ -176,6 +190,9 @@
 ;; @returns (response bool uint) - OK true if access granted, or an error.
 (define-public (grant-access (record-id uint) (provider-address principal) (access-type uint) (expiration-date uint) (current-timestamp uint))
   (begin
+    (asserts! (is-valid-access-type access-type) ERR-NOT-AUTHORIZED)
+    (asserts! (is-valid-timestamp current-timestamp) ERR-NOT-AUTHORIZED)
+    (asserts! (or (is-eq expiration-date u0) (> expiration-date current-timestamp)) ERR-NOT-AUTHORIZED)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
     (asserts! (not (is-eq provider-address tx-sender)) ERR-SELF-GRANT)
     (asserts! (is-some (map-get? pending-access-requests {record-id: record-id, provider-address: provider-address})) ERR-NO-PENDING-ACCESS)
