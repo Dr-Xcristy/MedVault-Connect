@@ -153,8 +153,6 @@
 ;; @returns (response bool uint) - OK true if request submitted, or an error.
 (define-public (request-access (record-id uint) (message (string-ascii 256)) (current-timestamp uint))
   (begin
-    (asserts! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)
-
     (let ((record (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)))
       (asserts! (not (is-eq tx-sender (get owner record))) ERR-SELF-GRANT)
       (asserts! (is-none (map-get? granted-access {record-id: record-id, provider-address: tx-sender})) ERR-ALREADY-GRANTED)
