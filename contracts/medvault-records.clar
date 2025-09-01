@@ -87,8 +87,8 @@
 
 (define-private (is-record-owner (record-id uint))
   (match (get-record-owner record-id)
-    (ok owner) (is-eq tx-sender owner)
-    false
+    ok-val (is-eq tx-sender ok-val)
+    err-val false
   )
 )
 
