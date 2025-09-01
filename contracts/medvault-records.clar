@@ -104,6 +104,14 @@
   (and (>= timestamp MIN-TIMESTAMP) (<= timestamp MAX-TIMESTAMP))
 )
 
+(define-private (is-valid-message (message (string-ascii 256)))
+  (<= (len message) u256)
+)
+
+(define-private (is-valid-principal (address principal))
+  (not (is-eq address 'SP000000000000000000002Q6VF78))
+)
+
 (define-private (is-valid-access-type (access-type uint))
   (or (is-eq access-type ACCESS-TYPE-READ-ONLY) (is-eq access-type ACCESS-TYPE-FULL-ACCESS))
 )
@@ -167,6 +175,9 @@
 ;; @returns (response bool uint) - OK true if request submitted, or an error.
 (define-public (request-access (record-id uint) (message (string-ascii 256)) (current-timestamp uint))
   (begin
+    (asserts! (is-valid-message message) ERR-NOT-AUTHORIZED)
+    (asserts! (is-valid-timestamp current-timestamp) ERR-NOT-AUTHORIZED)
+
     (let ((record (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)))
       (asserts! (not (is-eq tx-sender (get owner record))) ERR-SELF-GRANT)
       (asserts! (is-none (map-get? granted-access {record-id: record-id, provider-address: tx-sender})) ERR-ALREADY-GRANTED)
@@ -218,6 +229,7 @@
 ;; @returns (response bool uint) - OK true if access revoked, or an error.
 (define-public (revoke-access (record-id uint) (provider-address principal))
   (begin
+    (asserts! (is-valid-principal provider-address) ERR-INVALID-PROVIDER-ADDRESS)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
     (asserts! (is-some (map-get? granted-access {record-id: record-id, provider-address: provider-address})) ERR-NO-ACTIVE-ACCESS)
 
@@ -232,6 +244,7 @@
 ;; @returns (response bool uint) - OK true if denied, or an error.
 (define-public (deny-access-request (record-id uint) (provider-address principal))
   (begin
+    (asserts! (is-valid-principal provider-address) ERR-INVALID-PROVIDER-ADDRESS)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
     (asserts! (is-some (map-get? pending-access-requests {record-id: record-id, provider-address: provider-address})) ERR-NO-PENDING-ACCESS)
 
