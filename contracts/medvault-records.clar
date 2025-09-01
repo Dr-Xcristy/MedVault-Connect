@@ -18,6 +18,8 @@
 (define-constant ERR-PENDING-ACCESS-EXISTS (err u1008))
 (define-constant ERR-INVALID-PROVIDER-ADDRESS (err u1009))
 (define-constant ERR-SELF-GRANT (err u1010))
+(define-constant ERR-INVALID-IPFS-HASH (err u1011))
+(define-constant ERR-ACCESS-EXPIRED (err u1012))
 
 ;; Roles and Access Types
 (define-constant ACCESS-TYPE-READ-ONLY u1)
@@ -44,7 +46,7 @@
 ;; Map: record-id-counter
 ;; Generates unique IDs for new medical records.
 ;; Value: (uint)
-(define-private-variable record-id-counter uint u0)
+(define-data-var record-id-counter uint u0)
 
 ;; Map: granted-access
 ;; Stores active access grants for records.
@@ -76,12 +78,26 @@
 
 ;; --- Private Helper Functions ---
 
-(define-read-only fun get-record-owner (record-id uint)
-  (ok (get owner (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)))
+(define-read-only (get-record-owner (record-id uint))
+  (match (map-get? patient-records record-id)
+    record (ok (get owner record))
+    ERR-RECORD-NOT-FOUND
+  )
 )
 
-(define-private fun is-record-owner (record-id uint)
-  (is-eq tx-sender (get-record-owner record-id))
+(define-private (is-record-owner (record-id uint))
+  (match (get-record-owner record-id)
+    (ok owner) (is-eq tx-sender owner)
+    false
+  )
+)
+
+(define-private (is-valid-ipfs-hash (hash (string-ascii 256)))
+  (and (> (len hash) u0) (<= (len hash) u256))
+)
+
+(define-private (is-access-expired (access-info {granted-by: principal, access-type: uint, grant-date: uint, expiration-date: uint}) (current-timestamp uint))
+  (and (> (get expiration-date access-info) u0) (>= current-timestamp (get expiration-date access-info)))
 )
 
 ;; --- Public Functions ---
@@ -90,9 +106,9 @@
 ;; @param ipfs-hash (string-ascii 256) - The IPFS hash pointing to the encrypted medical data.
 ;; @param current-timestamp uint - Current timestamp, provided by the calling dApp for determinism.
 ;; @returns (response uint uint) - OK with the new record ID, or an error.
-(define-public fun create-record (ipfs-hash (string-ascii 256)) (current-timestamp uint))
+(define-public (create-record (ipfs-hash (string-ascii 256)) (current-timestamp uint))
   (begin
-    (asserts! (not (is-eq ipfs-hash "")) ERR-INVALID-RECORD-ID)
+    (asserts! (is-valid-ipfs-hash ipfs-hash) ERR-INVALID-IPFS-HASH)
 
     (var-set record-id-counter (+ (var-get record-id-counter) u1))
     (let ((new-record-id (var-get record-id-counter)))
@@ -112,17 +128,21 @@
 ;; @param new-ipfs-hash (string-ascii 256) - The new IPFS hash.
 ;; @param current-timestamp uint - Current timestamp.
 ;; @returns (response bool uint) - OK true if updated, or an error.
-(define-public fun update-record-ipfs-hash (record-id uint) (new-ipfs-hash (string-ascii 256)) (current-timestamp uint))
+(define-public (update-record-ipfs-hash (record-id uint) (new-ipfs-hash (string-ascii 256)) (current-timestamp uint))
   (begin
-    (asserts! (not (is-eq new-ipfs-hash "")) ERR-INVALID-RECORD-ID)
-    (asserts! (map-contains? patient-records record-id) ERR-RECORD-NOT-FOUND)
+    (asserts! (is-valid-ipfs-hash new-ipfs-hash) ERR-INVALID-IPFS-HASH)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
 
-    (map-set patient-records record-id (merge (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND) {
-      ipfs-hash: new-ipfs-hash,
-      last-update-date: current-timestamp
-    }))
-    (ok true)
+    (match (map-get? patient-records record-id)
+      record (begin
+        (map-set patient-records record-id (merge record {
+          ipfs-hash: new-ipfs-hash,
+          last-update-date: current-timestamp
+        }))
+        (ok true)
+      )
+      ERR-RECORD-NOT-FOUND
+    )
   )
 )
 
@@ -131,18 +151,21 @@
 ;; @param message (string-ascii 256) - An optional message to the patient.
 ;; @param current-timestamp uint - Current timestamp.
 ;; @returns (response bool uint) - OK true if request submitted, or an error.
-(define-public fun request-access (record-id uint) (message (string-ascii 256)) (current-timestamp uint))
+(define-public (request-access (record-id uint) (message (string-ascii 256)) (current-timestamp uint))
   (begin
-    (asserts! (map-contains? patient-records record-id) ERR-RECORD-NOT-FOUND)
-    (asserts! (not (is-eq tx-sender (get owner (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)))) ERR-SELF-GRANT)
-    (asserts! (not (map-contains? granted-access {record-id: record-id, provider-address: tx-sender})) ERR-ALREADY-GRANTED)
-    (asserts! (not (map-contains? pending-access-requests {record-id: record-id, provider-address: tx-sender})) ERR-PENDING-ACCESS-EXISTS)
+    (asserts! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)
 
-    (map-set pending-access-requests {record-id: record-id, provider-address: tx-sender} {
-      request-date: current-timestamp,
-      message: message
-    })
-    (ok true)
+    (let ((record (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND)))
+      (asserts! (not (is-eq tx-sender (get owner record))) ERR-SELF-GRANT)
+      (asserts! (is-none (map-get? granted-access {record-id: record-id, provider-address: tx-sender})) ERR-ALREADY-GRANTED)
+      (asserts! (is-none (map-get? pending-access-requests {record-id: record-id, provider-address: tx-sender})) ERR-PENDING-ACCESS-EXISTS)
+
+      (map-set pending-access-requests {record-id: record-id, provider-address: tx-sender} {
+        request-date: current-timestamp,
+        message: message
+      })
+      (ok true)
+    )
   )
 )
 
@@ -153,15 +176,12 @@
 ;; @param expiration-date uint - Optional: Expiration timestamp for access (u0 for indefinite).
 ;; @param current-timestamp uint - Current timestamp.
 ;; @returns (response bool uint) - OK true if access granted, or an error.
-(define-public fun grant-access (record-id uint) (provider-address principal) (access-type uint) (expiration-date uint) (current-timestamp uint))
+(define-public (grant-access (record-id uint) (provider-address principal) (access-type uint) (expiration-date uint) (current-timestamp uint))
   (begin
-    (asserts! (map-contains? patient-records record-id) ERR-RECORD-NOT-FOUND)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
-    (asserts! (not (is-eq provider-address tx-sender)) ERR-SELF-GRANT) ;; Owner cannot grant themselves access as they already have it.
-    (asserts! (is-some (get-record-owner record-id)) ERR-INVALID-PROVIDER-ADDRESS) ;; Simple check if provider address is valid, could be improved.
-
-    (asserts! (map-contains? pending-access-requests {record-id: record-id, provider-address: provider-address}) ERR-NO-PENDING-ACCESS)
-    (asserts! (not (map-contains? granted-access {record-id: record-id, provider-address: provider-address})) ERR-ALREADY-GRANTED)
+    (asserts! (not (is-eq provider-address tx-sender)) ERR-SELF-GRANT)
+    (asserts! (is-some (map-get? pending-access-requests {record-id: record-id, provider-address: provider-address})) ERR-NO-PENDING-ACCESS)
+    (asserts! (is-none (map-get? granted-access {record-id: record-id, provider-address: provider-address})) ERR-ALREADY-GRANTED)
 
     ;; Remove pending request
     (map-delete pending-access-requests {record-id: record-id, provider-address: provider-address})
@@ -181,11 +201,10 @@
 ;; @param record-id uint - The ID of the record.
 ;; @param provider-address principal - The address of the healthcare provider whose access is being revoked.
 ;; @returns (response bool uint) - OK true if access revoked, or an error.
-(define-public fun revoke-access (record-id uint) (provider-address principal))
+(define-public (revoke-access (record-id uint) (provider-address principal))
   (begin
-    (asserts! (map-contains? patient-records record-id) ERR-RECORD-NOT-FOUND)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
-    (asserts! (map-contains? granted-access {record-id: record-id, provider-address: provider-address}) ERR-NO-ACTIVE-ACCESS)
+    (asserts! (is-some (map-get? granted-access {record-id: record-id, provider-address: provider-address})) ERR-NO-ACTIVE-ACCESS)
 
     (map-delete granted-access {record-id: record-id, provider-address: provider-address})
     (ok true)
@@ -196,11 +215,10 @@
 ;; @param record-id uint - The ID of the record.
 ;; @param provider-address principal - The address of the provider whose request is being denied.
 ;; @returns (response bool uint) - OK true if denied, or an error.
-(define-public fun deny-access-request (record-id uint) (provider-address principal))
+(define-public (deny-access-request (record-id uint) (provider-address principal))
   (begin
-    (asserts! (map-contains? patient-records record-id) ERR-RECORD-NOT-FOUND)
     (asserts! (is-record-owner record-id) ERR-NOT-RECORD-OWNER)
-    (asserts! (map-contains? pending-access-requests {record-id: record-id, provider-address: provider-address}) ERR-NO-PENDING-ACCESS)
+    (asserts! (is-some (map-get? pending-access-requests {record-id: record-id, provider-address: provider-address})) ERR-NO-PENDING-ACCESS)
 
     (map-delete pending-access-requests {record-id: record-id, provider-address: provider-address})
     (ok true)
@@ -212,28 +230,49 @@
 ;; @desc Retrieves information about a specific medical record.
 ;; @param record-id uint - The ID of the record.
 ;; @returns (response (tuple (owner principal) (ipfs-hash (string-ascii 256)) (creation-date uint) (last-update-date uint)) uint)
-(define-read-only fun get-record (record-id uint)
-  (ok (unwrap! (map-get? patient-records record-id) ERR-RECORD-NOT-FOUND))
+(define-read-only (get-record (record-id uint))
+  (match (map-get? patient-records record-id)
+    record (ok record)
+    ERR-RECORD-NOT-FOUND
+  )
 )
 
-;; @desc Checks if a provider has active access to a record.
+;; @desc Checks if a provider has active access to a record and validates expiration.
 ;; @param record-id uint - The ID of the record.
 ;; @param provider-address principal - The address of the provider.
+;; @param current-timestamp uint - Current timestamp to check expiration.
 ;; @returns (response (optional (tuple (granted-by principal) (access-type uint) (grant-date uint) (expiration-date uint))) uint)
-(define-read-only fun check-access (record-id uint) (provider-address principal))
-  (ok (map-get? granted-access {record-id: record-id, provider-address: provider-address}))
+(define-read-only (check-access (record-id uint) (provider-address principal) (current-timestamp uint))
+  (match (map-get? granted-access {record-id: record-id, provider-address: provider-address})
+    access-info (if (is-access-expired access-info current-timestamp)
+                   (ok none)
+                   (ok (some access-info)))
+    (ok none)
+  )
 )
 
 ;; @desc Checks for a pending access request from a provider for a record.
 ;; @param record-id uint - The ID of the record.
 ;; @param provider-address principal - The address of the provider.
 ;; @returns (response (optional (tuple (request-date uint) (message (string-ascii 256)))) uint)
-(define-read-only fun check-pending-request (record-id uint) (provider-address principal))
+(define-read-only (check-pending-request (record-id uint) (provider-address principal))
   (ok (map-get? pending-access-requests {record-id: record-id, provider-address: provider-address}))
 )
 
 ;; @desc Retrieves the current record ID counter.
 ;; @returns (response uint uint)
-(define-read-only fun get-record-id-counter ())
+(define-read-only (get-record-id-counter)
   (ok (var-get record-id-counter))
+)
+
+;; @desc Checks if a provider has valid (non-expired) access to a record.
+;; @param record-id uint - The ID of the record.
+;; @param provider-address principal - The address of the provider.
+;; @param current-timestamp uint - Current timestamp to check expiration.
+;; @returns (response bool uint) - OK true if access is valid, false otherwise.
+(define-read-only (has-valid-access (record-id uint) (provider-address principal) (current-timestamp uint))
+  (match (map-get? granted-access {record-id: record-id, provider-address: provider-address})
+    access-info (ok (not (is-access-expired access-info current-timestamp)))
+    (ok false)
+  )
 )
